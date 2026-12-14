@@ -53,6 +53,14 @@ VALUES ($1, now(), now(), 'gridcell_v1', $2::vector)`, mmsi, v); err != nil {
 	embed(1, vec(map[int]float64{0: 1}))
 	embed(2, vec(map[int]float64{0: 0.95, 1: 0.05}))
 	embed(3, vec(map[int]float64{40: 1}))
+	// An older window for 3 that matches 1 exactly must not count: only each
+	// vessel's latest window is compared, and 3 must appear once.
+	if _, err := pool.Exec(ctx, `
+INSERT INTO vessel_embeddings (mmsi, window_start, window_end, method, embedding)
+VALUES (3, now() - interval '2 days', now() - interval '1 day', 'gridcell_v1', $1::vector)`,
+		vec(map[int]float64{0: 1})); err != nil {
+		t.Fatalf("embed old window: %v", err)
+	}
 
 	s := New(pool)
 
@@ -68,6 +76,9 @@ VALUES ($1, now(), now(), 'gridcell_v1', $2::vector)`, mmsi, v); err != nil {
 	}
 	if got[0].Similarity <= got[1].Similarity {
 		t.Errorf("results not similarity-ordered: %+v", got)
+	}
+	if got[1].MMSI != 3 || got[1].Similarity > 0.1 {
+		t.Errorf("second = %+v, want vessel 3 scored on its latest (orthogonal) window", got[1])
 	}
 	if got[0].Similarity < 0.9 {
 		t.Errorf("vessel 2 similarity = %.3f, want >= 0.9", got[0].Similarity)
