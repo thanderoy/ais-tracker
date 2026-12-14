@@ -1,10 +1,14 @@
-// Package sts detects ship-to-ship transfers: two vessels holding position
-// within a few hundred metres of each other for at least half an hour, both
-// moving slowly. A periodic worker snapshots recent positions per 5-minute
-// bucket, runs a spatial self-join over them (GIST-pruned by ST_DWithin),
-// aggregates each candidate pair's closeness over time, and upserts qualifying
-// pairs into sts_events — opening them and closing them once the vessels part. Pier-side vessels are filtered
-// out by excluding positions inside a port polygon.
+// Package sts detects ship-to-ship transfers: two seagoing cargo vessels, at
+// least one of them a tanker, holding position within a few hundred metres of
+// each other for at least half an hour, both moving slowly, well away from any
+// port. A periodic worker snapshots recent positions per 5-minute bucket, runs a
+// spatial self-join over them (GIST-pruned by ST_DWithin), aggregates each
+// candidate pair's closeness over time, and upserts qualifying pairs into
+// sts_events, opening them and closing them once the vessels part.
+//
+// Most vessels on the feed are inland barges, harbour craft and small boats
+// that sit side by side all day, so the vessel filters carry as much weight as
+// the geometry: without them nearly every moored pair reads as a transfer.
 package sts
 
 import (
@@ -29,29 +33,43 @@ const (
 	maxSpeedKnots = 3.0              // both vessels moving slower than this
 	minDuration   = 30 * time.Minute // minimum time held together
 	timeTolerance = 5 * time.Minute  // bucket width: reports in the same bucket count as contemporaneous
+
+	// portClearanceM keeps the scan out of harbour complexes and their inner
+	// anchorages. Port polygons are 2 km circles around a WPI point, far smaller
+	// than a port such as Rotterdam or Antwerp, so a radius around each port
+	// centroid is the better proxy for "at sea".
+	portClearanceM = 10000.0
+	// minLengthM drops small craft (tugs, bunker boats, pilot launches) that
+	// report a cargo or tanker type. Vessels that don't report a length stay in.
+	minLengthM = 50
 )
 
 // snapshotSQL reduces recent positions to one point per vessel per
-// timeTolerance bucket, keeping only slow vessels outside any port (pier-side
-// vessels would otherwise match). It lands in a temp table so the self-join
+// timeTolerance bucket, keeping only slow cargo vessels and tankers (AIS ship
+// types 70-89) of seagoing size, away from any port. It lands in a temp table so the self-join
 // below can use a GiST index: a CTE referenced twice is materialized without
 // one, and the join then degrades to a nested loop over every pair of points.
 //
-// $1 lookback, $2 max speed (kn), $3 bucket width.
+// $1 lookback, $2 max speed (kn), $3 bucket width, $4 port clearance (m),
+// $5 minimum length (m).
 const snapshotSQL = `
 CREATE TEMP TABLE sts_slow ON COMMIT DROP AS
 SELECT DISTINCT ON (p.mmsi, bucket) p.mmsi, time_bucket($3::interval, p.reported_at) AS bucket,
-       p.reported_at, p.geog
+       p.reported_at, p.geog, (v.ship_type BETWEEN 80 AND 89) AS tanker
 FROM positions p
+JOIN vessels v ON v.mmsi = p.mmsi
 WHERE p.reported_at > now() - $1::interval
   AND p.sog IS NOT NULL AND p.sog < $2
-  AND NOT EXISTS (SELECT 1 FROM ports pt WHERE ST_DWithin(p.geog, pt.polygon, 0))
+  AND v.ship_type BETWEEN 70 AND 89
+  AND (v.length_m IS NULL OR v.length_m >= $5)
+  AND NOT EXISTS (SELECT 1 FROM ports pt WHERE ST_DWithin(p.geog, pt.centroid, $4))
 ORDER BY p.mmsi, bucket, p.reported_at DESC`
 
 const snapshotIndexSQL = `CREATE INDEX ON sts_slow USING gist (geog)`
 
 // detectSQL finds STS pairs in the snapshot. pairs is the spatial self-join
-// within each bucket, in canonical mmsi order; agg reduces each pair to its
+// within each bucket, in canonical mmsi order, where at least one side is a
+// tanker; agg reduces each pair to its
 // span, closest approach, and centroid, keeping only pairs held together past
 // minDuration. A pair is still open when the vessels' most recent positions are
 // still within range; otherwise it closed when they last were.
@@ -65,6 +83,7 @@ WITH pairs AS (
   FROM sts_slow a JOIN sts_slow b
     ON a.bucket = b.bucket
    AND a.mmsi < b.mmsi
+   AND (a.tanker OR b.tanker)
    AND ST_DWithin(a.geog, b.geog, $2)
 ),
 agg AS (
@@ -121,17 +140,17 @@ func NewScanWorker(pool *pgxpool.Pool, logger *slog.Logger, lookback time.Durati
 func (w *ScanWorker) Timeout(*river.Job[ScanArgs]) time.Duration { return 2 * time.Minute }
 
 // Work snapshots recent slow positions, then runs the detection over them in
-// one transaction (the temp table drops on commit). Without port polygons every
-// pair of vessels moored side by side reads as a transfer, so the scan skips
-// until ports are seeded.
+// one transaction (the temp table drops on commit). Without ports every pair of
+// vessels moored side by side in a harbour reads as a transfer, so the scan
+// skips until ports are seeded.
 func (w *ScanWorker) Work(ctx context.Context, _ *river.Job[ScanArgs]) error {
 	var havePorts bool
 	if err := w.pool.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM ports WHERE polygon IS NOT NULL)`).Scan(&havePorts); err != nil {
+		`SELECT EXISTS (SELECT 1 FROM ports)`).Scan(&havePorts); err != nil {
 		return fmt.Errorf("check ports: %w", err)
 	}
 	if !havePorts {
-		w.logger.Warn("sts scan skipped: no port polygons loaded (run seed-ports)")
+		w.logger.Warn("sts scan skipped: no ports loaded (run seed-ports)")
 		return nil
 	}
 
@@ -141,7 +160,7 @@ func (w *ScanWorker) Work(ctx context.Context, _ *river.Job[ScanArgs]) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, snapshotSQL, w.lookback, maxSpeedKnots, timeTolerance); err != nil {
+	if _, err := tx.Exec(ctx, snapshotSQL, w.lookback, maxSpeedKnots, timeTolerance, portClearanceM, minLengthM); err != nil {
 		return fmt.Errorf("snapshot slow positions: %w", err)
 	}
 	if _, err := tx.Exec(ctx, snapshotIndexSQL); err != nil {

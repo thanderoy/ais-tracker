@@ -78,13 +78,19 @@ func TestPortCallDetection(t *testing.T) {
 	seedPos(ctx, t, pool, 1003, 31, 0.001, 0.0012, 8)
 	seedPos(ctx, t, pool, 1003, 20, 5.0, 5.0, 12)
 
+	// 1004: in port for 150 min, longer than the 2h lookback, still there ->
+	// one OPEN call whose arrival stays pinned across runs.
+	for m := 150.0; m >= 0; m -= 10 {
+		seedPos(ctx, t, pool, 1004, m, 0.001, 0.001, 0.2)
+	}
+
 	w := NewScanWorker(pool, quietLogger(), defaultLookback, defaultMinDuration)
 	if err := w.Work(ctx, &river.Job[ScanArgs]{}); err != nil {
 		t.Fatalf("work: %v", err)
 	}
 
 	assertState := func(stage string) {
-		// Exactly two calls: 1001 open, 1002 closed. 1003 produced none.
+		// Exactly three calls: 1001 and 1004 open, 1002 closed. 1003 produced none.
 		type row struct {
 			open      bool
 			positions int
@@ -107,8 +113,15 @@ func TestPortCallDetection(t *testing.T) {
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
 		}
-		if len(got) != 2 {
-			t.Fatalf("%s: got %d port calls, want 2 (%v)", stage, len(got), got)
+		var total int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM port_calls`).Scan(&total); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 3 || total != 3 {
+			t.Fatalf("%s: got %d port calls (%d rows), want 3 (%v)", stage, len(got), total, got)
+		}
+		if r, ok := got[1004]; !ok || !r.open {
+			t.Errorf("%s: vessel 1004 = %+v, want open", stage, r)
 		}
 		if r, ok := got[1001]; !ok || !r.open {
 			t.Errorf("%s: vessel 1001 = %+v, want open", stage, r)
@@ -127,4 +140,22 @@ func TestPortCallDetection(t *testing.T) {
 		t.Fatalf("work 2: %v", err)
 	}
 	assertState("second run (idempotent)")
+
+	// Let 30 minutes pass by shifting everything back. The arrivals of 1004
+	// (still in port) and 1002 (departed within the window) now lie beyond the
+	// lookback, so only pinning keeps their arrived_at (the upsert key) stable;
+	// without it this run would record each a second time.
+	for _, q := range []string{
+		`UPDATE positions SET reported_at = reported_at - interval '30 minutes'`,
+		`UPDATE port_calls SET arrived_at = arrived_at - interval '30 minutes',
+		                       departed_at = departed_at - interval '30 minutes'`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("shift time: %v", err)
+		}
+	}
+	if err := w.Work(ctx, &river.Job[ScanArgs]{}); err != nil {
+		t.Fatalf("work 3: %v", err)
+	}
+	assertState("third run (long stay past the lookback)")
 }
