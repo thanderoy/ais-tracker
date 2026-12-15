@@ -128,7 +128,7 @@ func run() int {
 	q, err := queue.New(pool, queue.Config{MaxWorkers: cfg.WorkerPoolSize}, logger,
 		enrich.Register(pool, logger),
 		backfill.Register(pool, logger, time.Hour),
-		portcall.Register(pool, logger, 5*time.Minute, 6*time.Hour, 15*time.Minute),
+		portcall.Register(pool, logger, 5*time.Minute, 2*time.Hour, 15*time.Minute),
 		geofence.Register(pool, logger, time.Minute, 10*time.Minute),
 		sts.Register(pool, logger, 10*time.Minute, time.Hour),
 		destnorm.Register(pool, logger, 15*time.Minute, 24*time.Hour),

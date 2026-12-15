@@ -59,6 +59,20 @@ func TestSTSDetection(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	// 5001/5002: ~110m apart and slow for 40 min, then 5002 drifts off fast.
+	// Every vessel below is a seagoing tanker (type 80, 180 m) unless its case
+	// says otherwise, so each case isolates one rule.
+	if _, err := pool.Exec(ctx, `
+INSERT INTO vessels (mmsi, name, ship_type, length_m) VALUES
+  (5001,'A',80,180),(5002,'B',80,180),
+  (6001,'C',80,180),(6002,'D',80,180),
+  (6101,'E',80,180),(6102,'F',80,180),
+  (7001,'G',80,180),(7002,'H',80,180),
+  (8001,'I',NULL,NULL),(8002,'J',NULL,NULL),
+  (8101,'K',70,180),(8102,'L',70,180),
+  (8201,'M',80,30),(8202,'N',80,30)`); err != nil {
+		t.Fatalf("seed vessels: %v", err)
+	}
+
 	seedTrack(ctx, t, pool, 5001, 40, 0, 10.0, 10.0, 1.0)
 	seedTrack(ctx, t, pool, 5002, 40, 5, 10.001, 10.0, 0.8)
 	seedOne(ctx, t, pool, 5002, 0, 10.5, 10.0, 9.0) // drifted away
@@ -68,8 +82,22 @@ func TestSTSDetection(t *testing.T) {
 	seedTrack(ctx, t, pool, 6002, 40, 0, 20.001, 20.0, 0.5)
 
 	// 7001/7002: close and slow but only 10 min -> under threshold.
+	// Inside the 10 km port clearance but outside the 2 km port polygon: an
+	// anchorage, not open sea.
+	seedTrack(ctx, t, pool, 6101, 40, 0, 20.05, 20.0, 0.5)
+	seedTrack(ctx, t, pool, 6102, 40, 0, 20.051, 20.0, 0.5)
+
 	seedTrack(ctx, t, pool, 7001, 10, 0, 30.0, 30.0, 1.0)
 	seedTrack(ctx, t, pool, 7002, 10, 0, 30.001, 30.0, 1.0)
+
+	// Untyped vessels (no static data), two cargo ships with no tanker, and two
+	// small tankers: each held together long enough, none is an STS.
+	seedTrack(ctx, t, pool, 8001, 40, 0, 40.0, 40.0, 0.5)
+	seedTrack(ctx, t, pool, 8002, 40, 0, 40.001, 40.0, 0.5)
+	seedTrack(ctx, t, pool, 8101, 40, 0, 41.0, 40.0, 0.5)
+	seedTrack(ctx, t, pool, 8102, 40, 0, 41.001, 40.0, 0.5)
+	seedTrack(ctx, t, pool, 8201, 40, 0, 42.0, 40.0, 0.5)
+	seedTrack(ctx, t, pool, 8202, 40, 0, 42.001, 40.0, 0.5)
 
 	w := NewScanWorker(pool, quietLogger(), defaultLookback)
 
@@ -104,7 +132,7 @@ VALUES ('P','Port','PP', ST_MakePoint(20,20)::geography,
 			t.Fatal(err)
 		}
 		if count != 1 {
-			t.Fatalf("%s: sts_events count = %d, want 1 (pier-side or brief pair leaked)", stage, count)
+			t.Fatalf("%s: sts_events count = %d, want 1 (a filtered pair leaked)", stage, count)
 		}
 
 		var mmsiA, mmsiB int64

@@ -1,10 +1,13 @@
 // Package portcall detects port calls: a vessel enters a port polygon, stays
 // longer than a minimum duration (filtering out cruise-throughs), then leaves.
-// A periodic worker runs one spatial-temporal query every few minutes that
-// tags recent positions with the port they sit inside, run-length-encodes each
-// vessel's stream into contiguous in-port visits (gaps and islands), and
-// upserts them into port_calls — opening arrivals and closing them on
-// departure. It is the closest the project comes to a genuinely gnarly query.
+// A periodic worker tags recent positions with the port they sit inside,
+// run-length-encodes each vessel's stream into contiguous in-port visits (gaps
+// and islands), and upserts them into port_calls, opening arrivals and closing
+// them on departure.
+//
+// The scan runs in three steps inside one transaction. Tagging is the expensive
+// part, so it happens once, into a temp table, and only for positions that are
+// actually inside a port; the visit logic then reads plain rows.
 package portcall
 
 import (
@@ -21,42 +24,87 @@ import (
 
 // Defaults tune the detector. lookback bounds how far back each scan reads;
 // minDuration is how long a vessel must sit in a port for the stay to count as
-// a call rather than a transit.
+// a call rather than a transit. Calls that still overlap the window pin it back
+// to their arrival, so lookback only has to cover minDuration plus the scan interval
+// with margin.
 const (
-	defaultLookback    = 6 * time.Hour
+	defaultLookback    = 2 * time.Hour
 	defaultMinDuration = 15 * time.Minute
 	defaultInterval    = 5 * time.Minute
 )
 
-// detectSQL tags recent positions with the port polygon they fall inside,
-// collapses contiguous in-port runs into visits, and upserts them.
+// tagRecentSQL records every recent position that falls inside a port polygon,
+// with the nearest such port when polygons overlap.
 //
-//   - The scan window is pulled back to cover any still-open port call so a
-//     long visit's arrival stays inside the recomputed run and its arrived_at
-//     (the upsert key) is stable across runs.
+// The join runs position-first: each position probes the ports' GiST index.
+// Left to itself the planner prefers port-first, ANDing each port's spatial
+// bitmap with a bitmap of every position in the window, once per port, which
+// takes minutes. Work disables bitmap scans for the transaction to rule that
+// plan out.
+//
+// $1 lookback.
+const tagRecentSQL = `
+CREATE TEMP TABLE pc_tag ON COMMIT DROP AS
+SELECT DISTINCT ON (p.mmsi, p.reported_at) p.mmsi, p.reported_at, pt.id AS port_id
+FROM positions p
+JOIN ports pt ON ST_DWithin(p.geog, pt.polygon, 0)
+WHERE p.reported_at > now() - $1::interval
+  AND pt.polygon IS NOT NULL
+ORDER BY p.mmsi, p.reported_at, ST_Distance(p.geog, pt.centroid)`
+
+// tagPinnedSQL extends the tags back to the arrival of every call that still
+// overlaps the window (open, or departed within it), against that call's own
+// port. Without it a visit whose arrival has slid out of the window would be
+// recomputed from its tail, get a later arrived_at (the upsert key), and be
+// recorded a second time.
+//
+// $1 lookback.
+const tagPinnedSQL = `
+INSERT INTO pc_tag (mmsi, reported_at, port_id)
+SELECT DISTINCT ON (p.mmsi, p.reported_at) p.mmsi, p.reported_at, c.port_id
+FROM port_calls c
+JOIN ports pt ON pt.id = c.port_id
+JOIN positions p ON p.mmsi = c.mmsi
+                AND p.reported_at >= c.arrived_at
+                AND p.reported_at <= now() - $1::interval
+WHERE (c.departed_at IS NULL OR c.departed_at > now() - $1::interval)
+  AND ST_DWithin(p.geog, pt.polygon, 0)
+ORDER BY p.mmsi, p.reported_at`
+
+const tagIndexSQL = `CREATE INDEX ON pc_tag (mmsi, reported_at)`
+
+// detectSQL collapses each candidate vessel's tagged stream into visits and
+// upserts them. Candidates are vessels seen inside a port in the window plus
+// vessels with a pinned call; their full position stream is read by
+// (mmsi, reported_at) index and tagged by joining pc_tag, with no spatial work.
+//
+//   - Each candidate's window starts at now() - lookback, or at the arrival of
+//     its earliest pinned call if that is earlier.
 //   - A visit is open (departed_at NULL) when the vessel's most recent position
 //     is still the visit's last position; otherwise it closed on departure.
 //   - Visits shorter than minDuration ($2) are dropped, so transits don't count.
 //
-// $1 = lookback interval, $2 = minimum in-port duration.
+// $3 is the earliest start of any candidate's window, passed as a constant so
+// the planner can exclude older (compressed) chunks; the per-vessel start alone
+// is opaque to it and makes every vessel probe every chunk.
+//
+// $1 lookback, $2 minimum in-port duration, $3 earliest window start.
 const detectSQL = `
-WITH scan_start AS (
-  SELECT mmsi, now() - $1::interval AS start_at
-    FROM positions WHERE reported_at > now() - $1::interval
+WITH win AS (
+  SELECT mmsi, min(start_at) AS start_at FROM (
+    SELECT DISTINCT mmsi, now() - $1::interval AS start_at FROM pc_tag
+    UNION ALL
+    SELECT mmsi, arrived_at FROM port_calls
+    WHERE departed_at IS NULL OR departed_at > now() - $1::interval
+  ) s
   GROUP BY mmsi
-  UNION
-  SELECT mmsi, arrived_at FROM port_calls WHERE departed_at IS NULL
-),
-win AS (
-  SELECT mmsi, min(start_at) AS start_at FROM scan_start GROUP BY mmsi
 ),
 tagged AS (
-  SELECT p.mmsi, p.reported_at, p.sog,
-         (SELECT pt.id FROM ports pt
-           WHERE ST_DWithin(p.geog, pt.polygon, 0)
-           ORDER BY ST_Distance(p.geog, pt.centroid) LIMIT 1) AS port_id
-  FROM positions p
-  JOIN win w ON w.mmsi = p.mmsi AND p.reported_at >= w.start_at
+  SELECT p.mmsi, p.reported_at, p.sog, t.port_id
+  FROM win w
+  JOIN positions p ON p.mmsi = w.mmsi AND p.reported_at >= w.start_at
+                  AND p.reported_at >= $3
+  LEFT JOIN pc_tag t ON t.mmsi = p.mmsi AND t.reported_at = p.reported_at
 ),
 grp AS (
   SELECT mmsi, reported_at, sog, port_id,
@@ -122,14 +170,46 @@ func NewScanWorker(pool *pgxpool.Pool, logger *slog.Logger, lookback, minDuratio
 }
 
 // Timeout bounds a single scan.
-func (w *ScanWorker) Timeout(*river.Job[ScanArgs]) time.Duration { return time.Minute }
+func (w *ScanWorker) Timeout(*river.Job[ScanArgs]) time.Duration { return 2 * time.Minute }
 
-// Work runs the detection query and logs how many port-call rows it wrote or
-// updated.
+// Work tags in-port positions into a temp table, then runs the visit detection
+// over them, all in one transaction (the temp table drops on commit). It logs
+// how many port-call rows it wrote or updated.
 func (w *ScanWorker) Work(ctx context.Context, _ *river.Job[ScanArgs]) error {
-	tag, err := w.pool.Exec(ctx, detectSQL, w.lookback, w.minDuration)
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin port-call scan: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	steps := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"disable bitmap scans", `SET LOCAL enable_bitmapscan = off`, nil},
+		{"tag recent positions", tagRecentSQL, []any{w.lookback}},
+		{"tag pinned calls", tagPinnedSQL, []any{w.lookback}},
+		{"index tags", tagIndexSQL, nil},
+		{"analyze tags", `ANALYZE pc_tag`, nil},
+	}
+	for _, s := range steps {
+		if _, err := tx.Exec(ctx, s.sql, s.args...); err != nil {
+			return fmt.Errorf("port-call scan: %s: %w", s.name, err)
+		}
+	}
+	var earliest time.Time
+	if err := tx.QueryRow(ctx, `
+SELECT least(now() - $1::interval, min(arrived_at)) FROM port_calls
+WHERE departed_at IS NULL OR departed_at > now() - $1::interval`, w.lookback).Scan(&earliest); err != nil {
+		return fmt.Errorf("port-call scan: window start: %w", err)
+	}
+	tag, err := tx.Exec(ctx, detectSQL, w.lookback, w.minDuration, earliest)
 	if err != nil {
 		return fmt.Errorf("detect port calls: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit port-call scan: %w", err)
 	}
 	if n := tag.RowsAffected(); n > 0 {
 		w.logger.Info("port-call scan reconciled calls", "rows", n)
